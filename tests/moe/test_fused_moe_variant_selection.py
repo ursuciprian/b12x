@@ -70,3 +70,58 @@ def test_w4a16_select_preserves_exact_direct_and_dynamic_packed_routes(route_mod
         launches.select(
             tokens=9, route_ids_dtype=torch.int32, has_route_map=False, activation_amax=None,
         )
+
+
+def test_triton_route_planner_admits_up_to_512_routed_rows():
+    from b12x.moe.fused_moe import _impl
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        MoeDecodeQuery,
+        validate_moe_decode_config,
+    )
+    from b12x.preparation import FrozenMapping
+
+    assert _impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS == 512
+
+    def query_with_routed_rows(routed_rows: int) -> MoeDecodeQuery:
+        return MoeDecodeQuery(
+            quant_mode="nvfp4",
+            quant_modes=("nvfp4",),
+            source_format="nvfp4",
+            activation="silu",
+            io_dtype="bfloat16",
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=640,
+            top_k=10,
+            num_tokens=max(1, routed_rows // 10),
+            routed_rows=routed_rows,
+            route_num_experts=512,
+            route_logits_dtype="float32",
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=None,
+            swiglu_limit=float("inf"),
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            w13_layout="interleaved",
+            weight_layouts=("interleaved",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=False,
+            numerical_recipe=None,
+            controls=FrozenMapping({}),
+        )
+
+    triton_cfg = MoeDecodeConfig(
+        backend="dynamic",
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+        route_planner="triton",
+        max_active_clusters=24,
+    )
+    for rows in (10, 256, 400, 512):
+        validate_moe_decode_config(query_with_routed_rows(rows), triton_cfg, None)
+    with pytest.raises(ValueError, match="small NVFP4 SiLU workloads"):
+        validate_moe_decode_config(query_with_routed_rows(513), triton_cfg, None)

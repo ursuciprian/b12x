@@ -110,3 +110,15 @@ def test_plan_regimes_routes_large_rows_through_bf16_and_keeps_the_kernel_below(
         ref = x[:m].float() @ weight.T
         err = lambda t: ((t - ref).norm() / ref.norm()).item()
         assert err(a) <= 1.10 * err(b) + 1e-4, (m, err(a), err(b))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("n, k", ((336, 10240), (320, 10240), (10240, 384)))
+def test_cuda_triton_dequantize_matches_exact_reference(n, k):
+    torch.manual_seed(101)
+    values = (torch.randn(n, k, device="cuda") * 32).to(torch.float8_e4m3fn)
+    scale = torch.randint(115, 138, (n, k // 32), device="cuda", dtype=torch.uint8)
+    want = values.double() * torch.exp2(scale.double() - 127).repeat_interleave(32, dim=1)
+    got = D.dequantize(values, _swizzle(scale.cpu()).cuda())
+    assert got.dtype == torch.bfloat16
+    assert torch.equal(got.double(), want)

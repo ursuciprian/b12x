@@ -17,6 +17,8 @@ plan records and plan population stay the same. torch only: importable without C
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
 # ponytail: one constant from the k100 probe (M=1024 ties the A16 kernel, M=1264 is 1.2x faster); a per-shape table if a second
 # shape ever qualifies with a different crossover.
@@ -43,10 +45,87 @@ def unswizzle_scales(scale_bytes: torch.Tensor, n: int, k: int) -> torch.Tensor:
     return s.reshape(rows, cols)[:n, : k // 32]
 
 
+@triton.jit
+def _dequant_mxfp8_kernel(
+    values_ptr,
+    scale_ptr,
+    out_ptr,
+    n,
+    k,
+    num_ct,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    r = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    c_in_block = pid_k * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
+    r_mask = r < n
+    rt = r >> 7
+    r_sub = (r >> 5) & 3
+    r_lane = r & 31
+    ct = c_in_block >> 2
+    c_in = c_in_block & 3
+    phys_off = (
+        (((rt[:, None] * num_ct + ct[None, :]) * 32 + r_lane[:, None]) * 4 + r_sub[:, None])
+        * 4
+        + c_in[None, :]
+    )
+    sc_mask = r_mask[:, None] & ((c_in_block * 32)[None, :] < k)
+    u8 = tl.load(scale_ptr + phys_off, mask=sc_mask, other=127).to(tl.int32)
+    # 2^(u8 - 127) as FP32 -> BF16, matching torch.exp2(u8.float() - 127).to(bf16)
+    sc_f32 = tl.where(
+        u8 == 0,
+        5.877471754111438e-39,
+        tl.where(
+            u8 == 255,
+            float("inf"),
+            (u8 << 23).to(tl.float32, bitcast=True),
+        ),
+    )
+    sc_bf16 = sc_f32.to(tl.bfloat16)
+
+    # Flatten K dimension to [BLOCK_N, BLOCK_K] for coalesced load/store
+    k_flat = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    val_mask = r_mask[:, None] & (k_flat[None, :] < k)
+    vals_u8 = tl.load(
+        values_ptr + r[:, None].to(tl.int64) * k + k_flat[None, :],
+        mask=val_mask,
+        other=0,
+    )
+    vals_f8 = vals_u8.to(tl.float8e4nv, bitcast=True)
+    vals_bf16 = vals_f8.to(tl.bfloat16).reshape(BLOCK_N, BLOCK_K // 32, 32)
+    out_bf16 = (vals_bf16 * sc_bf16[:, :, None]).reshape(BLOCK_N, BLOCK_K)
+    tl.store(
+        out_ptr + r[:, None].to(tl.int64) * k + k_flat[None, :],
+        out_bf16,
+        mask=val_mask,
+    )
+
+
 def dequantize(values: torch.Tensor, scale_bytes: torch.Tensor) -> torch.Tensor:
     """MXFP8 [n, k] E4M3 values + F8_128x4 UE8M0 scales -> BF16 [n, k], exact for quantizer output (a NaN scale byte
     0xFF gives inf, and E4M3 subnormals under scales below ~2^-124 underflow in BF16; neither comes out of a quantizer)."""
     n, k = values.shape
+    if values.is_cuda and scale_bytes.is_cuda and k % 32 == 0:
+        padded_k = -(-k // 128) * 128
+        num_ct = -(-(padded_k // 32) // 4)
+        out = torch.empty((n, k), dtype=torch.bfloat16, device=values.device)
+        BLOCK_N = 16
+        BLOCK_K = 256
+        grid = (triton.cdiv(n, BLOCK_N), triton.cdiv(k, BLOCK_K))
+        _dequant_mxfp8_kernel[grid](
+            values.view(torch.uint8),
+            scale_bytes.view(torch.uint8),
+            out,
+            n,
+            k,
+            num_ct,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            num_warps=4,
+        )
+        return out
     scale = torch.exp2(unswizzle_scales(scale_bytes, n, k).float() - 127).to(torch.bfloat16)
     return (values.view(torch.float8_e4m3fn).to(torch.bfloat16).view(n, k // 32, 32) * scale[:, :, None]).view(n, k)
 

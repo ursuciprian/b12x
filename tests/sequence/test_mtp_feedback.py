@@ -629,3 +629,42 @@ def test_caps_and_run_validate_contract() -> None:
     for eps in (0.0, -1.0, math.inf, math.nan):
         with pytest.raises(ValueError, match="eps must be finite and positive"):
             mtp.run(binding, eps=eps)
+
+
+@pytest.mark.parametrize("add_token_path", (False, True))
+def test_prefill_gemm_small_and_large_live_rows_match_reference(
+    add_token_path: bool,
+) -> None:
+    from b12x.sequence.mtp_feedback import _cute_prefill
+
+    device = require_sm120()
+    torch.manual_seed(29)
+    streams = 4
+    hidden = 2560
+    cap_tokens = 128
+    cap_rows = cap_tokens * streams if add_token_path else cap_tokens
+    x = _randn((cap_rows, hidden), device=device, scale=0.35)
+    w = _randn((hidden, hidden), device=device, scale=hidden**-0.5)
+    tok_path = _randn((cap_tokens, hidden), device=device, scale=0.2) if add_token_path else None
+    out = torch.empty((cap_rows, hidden), device=device, dtype=torch.bfloat16)
+
+    launcher = _cute_prefill.compile_mtp_prefill_bf16_gemm(
+        cap_rows,
+        hidden,
+        hidden,
+        device=device,
+        streams=streams,
+        add_token_path=add_token_path,
+    )
+    for live_tokens in (1, 8, 16, 40, 128):
+        live_rows = live_tokens * streams if add_token_path else live_tokens
+        out.fill_(float("nan"))
+        launcher(x, w, out, token_path=tok_path, live_rows=live_rows)
+        torch.cuda.synchronize(device)
+        expected = F.linear(x[:live_rows], w).to(torch.bfloat16)
+        if add_token_path:
+            expected = (
+                expected.view(live_tokens, streams, hidden)
+                + tok_path[:live_tokens].unsqueeze(1)
+            ).view(live_rows, hidden).to(torch.bfloat16)
+        torch.testing.assert_close(out[:live_rows], expected, rtol=2e-2, atol=3e-2)

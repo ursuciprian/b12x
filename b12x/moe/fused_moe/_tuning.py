@@ -314,7 +314,7 @@ def validate_moe_decode_config(
     if config.route_planner == "triton" and config.dynamic_tile_m != 16:
         raise ValueError("the Triton route planner requires dynamic_tile_m=16")
     if config.route_planner == "triton" and not (
-        query.quant_mode == "nvfp4" and query.activation == "silu" and 0 < query.routed_rows <= 256
+        query.quant_mode == "nvfp4" and query.activation == "silu" and 0 < query.routed_rows <= 512
     ):
         raise ValueError("the Triton route planner only supports small NVFP4 SiLU workloads")
     if config.max_active_clusters is not None and config.max_active_clusters <= 0:

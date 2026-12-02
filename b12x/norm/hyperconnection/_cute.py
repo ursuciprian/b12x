@@ -604,7 +604,7 @@ class _PackedCombineNorm:
             eps,
             logit_stride,
         ).launch(
-            grid=(tokens, self.streams, 1),
+            grid=(self.streams, tokens, 1),
             block=(self._THREADS, 1, 1),
             stream=stream,
         )
@@ -621,7 +621,7 @@ class _PackedCombineNorm:
         eps: Float32,
         logit_stride: Int64,
     ) -> None:
-        token, residual_stream, _ = cute.arch.block_idx()
+        residual_stream, token, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         thread_i = Int32(thread)
         allocator = cutlass.utils.SmemAllocator()

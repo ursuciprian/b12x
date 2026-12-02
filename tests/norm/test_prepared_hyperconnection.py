@@ -339,3 +339,41 @@ def test_ordinary_rmsnorm_uses_affine_weight_without_offset(hidden, weight_dtype
             torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
             assert torch.isnan(normalized[rows:]).all()
             graph.reset()
+
+
+@pytest.mark.parametrize("tokens", (1, 16, 128))
+def test_prepared_combine_norm_matches_reference_across_rows(tokens: int) -> None:
+    device = require_b12x()
+    torch.manual_seed(42 + tokens)
+    streams, hidden = 4, 2560
+    width = streams * hidden
+    eps = 1e-6
+    state = (torch.randn((tokens, width), device=device) * 0.25).bfloat16()
+    block_output = (torch.randn((tokens, hidden), device=device) * 0.25).bfloat16()
+    injection = (torch.randn((tokens, streams), device=device) * 0.25).bfloat16()
+    weight = (torch.randn((width,), device=device) * 0.05).bfloat16()
+
+    declaration = hc.plan(
+        hc.Caps(device=device, max_tokens=tokens, hidden_size=hidden, streams=streams, lowrank=320),
+        invocation=FrozenMapping({"operation": "combine_norm", "eps": eps}),
+    )
+    request = declaration.request(
+        name=f"combine-norm-m{tokens}",
+        prepare_call=lambda prepared: PreparedCall(
+            run=lambda: _impl.run_combine_norm_impl(
+                state, block_output, injection, weight, eps=eps, plan=prepared,
+            )
+        ),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
+        session.prepare((request,))
+        combined, normalized = hc.run_combine_norm(
+            state, block_output, injection, weight, eps=eps, plan=declaration,
+        )
+        torch.cuda.synchronize(device)
+
+    expected_combined, expected_normalized = hc.reference.combine_norm(
+        state, block_output, injection, weight, streams=streams, eps=eps,
+    )
+    torch.testing.assert_close(combined, expected_combined, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(normalized, expected_normalized, rtol=2e-2, atol=2e-2)
